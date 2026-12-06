@@ -5,7 +5,7 @@
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "baseURL": "http://127.0.0.1:8789/v1",
-        "apiKey": "local-proxy"
+        "apiKey": "{file:~/.config/opencode/orcarouter-proxy/local-token}"
       },
       "models": {
         "deepseek/deepseek-v4-flash-free": {

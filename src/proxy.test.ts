@@ -5,18 +5,36 @@ import path from "node:path";
 import { AddressInfo } from "node:net";
 import { describe, expect, it, vi, afterEach, beforeEach } from "vitest";
 import { isLocalRequest, parseTargetUrl, createProxyServer, extractModel, ALLOWED_METHODS } from "./proxy.js";
-import { parseHost, parsePort, readSecret, validateCredentials } from "./config.js";
+import {
+  bearerMatches,
+  ensureLocalToken,
+  looseSecretFiles,
+  parseHost,
+  parsePort,
+  readSecret,
+  validateCredentials,
+  validateLocalToken,
+} from "./config.js";
 import {
   buildStats,
   classifyStatus,
   isFreeModel,
   loadStore,
+  MAX_MODELS_PER_MAP,
+  OTHER_MODELS_KEY,
   recordRequest,
   utcDay,
 } from "./counting.js";
 import type { ProxyConfig } from "./config.js";
 
 const TEST_API_KEY = "sk-orca-test-key-12345678";
+const TEST_LOCAL_TOKEN = "local-test-token-abcdefghijklmnop";
+const AUTH = { authorization: `Bearer ${TEST_LOCAL_TOKEN}` };
+
+/** fetch() with the local proxy token attached (caller headers win). */
+function authFetch(url: string, init: RequestInit & { duplex?: "half" } = {}): Promise<Response> {
+  return fetch(url, { ...init, headers: { ...AUTH, ...(init.headers as Record<string, string> | undefined) } });
+}
 
 function testConfig(overrides: Partial<ProxyConfig> = {}): ProxyConfig {
   return {
@@ -87,7 +105,7 @@ function rawRequest(
 function proxyDeps(fetchImpl: (url: unknown, init: unknown) => Promise<Response>, now = () => new Date()) {
   return {
     fetchImpl: fetchImpl as never,
-    readSecrets: () => ({ apiKey: TEST_API_KEY }),
+    readSecrets: () => ({ apiKey: TEST_API_KEY, localToken: TEST_LOCAL_TOKEN }),
     now,
   };
 }
@@ -273,13 +291,19 @@ describe("routing", () => {
     });
     expect(parseTargetUrl("/chat/completions/", "POST")?.isCounted).toBe(true);
   });
-  it("forwards but does not count anything else", () => {
-    expect(parseTargetUrl("/v1/models", "GET")?.isCounted).toBe(false);
+  it("forwards only completions POSTs and model GETs", () => {
+    expect(parseTargetUrl("/v1/chat/completions", "POST")?.isForwarded).toBe(true);
+    expect(parseTargetUrl("/v1/models", "GET")).toMatchObject({ isCounted: false, isForwarded: true });
+    expect(parseTargetUrl("/v1/models/deepseek/deepseek-v4-flash", "GET")?.isForwarded).toBe(true);
     expect(parseTargetUrl("/v1/messages", "POST")).toMatchObject({
       subPath: "/messages",
       isCounted: false,
+      isForwarded: false,
     });
-    expect(parseTargetUrl("/v1/chat/completions", "GET")?.isCounted).toBe(false);
+    expect(parseTargetUrl("/v1/chat/completions", "GET")).toMatchObject({ isCounted: false, isForwarded: false });
+    expect(parseTargetUrl("/v1/models", "POST")?.isForwarded).toBe(false);
+    expect(parseTargetUrl("/v1/modelsx", "GET")?.isForwarded).toBe(false);
+    expect(parseTargetUrl("/v1/keys", "GET")?.isForwarded).toBe(false);
   });
   it("rejects traversal and double slashes", () => {
     expect(parseTargetUrl("/v1/../x", "GET")).toBeNull();
@@ -290,6 +314,8 @@ describe("routing", () => {
     expect(ALLOWED_METHODS.has("GET")).toBe(true);
     expect(ALLOWED_METHODS.has("POST")).toBe(true);
     expect(ALLOWED_METHODS.has("TRACE")).toBe(false);
+    expect(ALLOWED_METHODS.has("DELETE")).toBe(false);
+    expect(ALLOWED_METHODS.has("PUT")).toBe(false);
     expect(ALLOWED_METHODS.has("CONNECT")).toBe(false);
   });
   it("rejects browser-marked requests", () => {
@@ -313,7 +339,7 @@ describe("proxy integration", () => {
   it("answers /healthz locally without upstream or credentials", async () => {
     const fetchImpl = vi.fn(async () => new Response("should not happen", { status: 500 }));
     const base = await listen(
-      createProxyServer(testConfig(), { fetchImpl, readSecrets: () => ({ apiKey: "" }) }),
+      createProxyServer(testConfig(), { fetchImpl, readSecrets: () => ({ apiKey: "", localToken: "" }) }),
     );
     const res = await fetch(`${base}/healthz`);
     expect(res.status).toBe(200);
@@ -327,7 +353,7 @@ describe("proxy integration", () => {
     const base = await listen(
       createProxyServer(config, {
         fetchImpl,
-        readSecrets: () => ({ apiKey: "" }),
+        readSecrets: () => ({ apiKey: "", localToken: "" }),
         now: () => new Date("2026-12-06T12:00:00Z"),
       }),
     );
@@ -355,7 +381,7 @@ describe("proxy integration", () => {
     const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`, { headers: { Origin: "http://evil" } });
+    const res = await authFetch(`${base}/v1/models`, { headers: { Origin: "http://evil" } });
     expect(res.status).toBe(403);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
@@ -366,7 +392,7 @@ describe("proxy integration", () => {
     const at = new Date("2026-12-06T12:00:00Z");
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl, () => at)));
     for (const model of ["deepseek/deepseek-v4-flash-free", "deepseek/deepseek-v4-flash"]) {
-      const res = await fetch(`${base}/v1/chat/completions`, {
+      const res = await authFetch(`${base}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }),
@@ -390,7 +416,7 @@ describe("proxy integration", () => {
     const at = new Date("2026-12-06T12:00:00Z");
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl, () => at)));
     const post = (model: string) =>
-      fetch(`${base}/v1/chat/completions`, {
+      authFetch(`${base}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model, messages: [] }),
@@ -403,19 +429,20 @@ describe("proxy integration", () => {
     expect(stats["by_model"]).toEqual({ "m-free": 1 });
   });
 
-  it("counts /responses but not /messages", async () => {
+  it("counts /responses and does not forward /messages", async () => {
     const fetchImpl = vi.fn(async () => okJson({}));
     const config = testConfig();
     const at = new Date("2026-12-06T12:00:00Z");
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl, () => at)));
     const post = (reqPath: string) =>
-      fetch(`${base}${reqPath}`, {
+      authFetch(`${base}${reqPath}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model: "m-free", messages: [] }),
       });
     expect((await post("/v1/responses")).status).toBe(200);
-    expect((await post("/v1/messages")).status).toBe(200);
+    expect((await post("/v1/messages")).status).toBe(404);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
     const stats = (await (await fetch(`${base}/stats`)).json()) as Record<string, unknown>;
     expect(stats).toMatchObject({ free_used: 1 });
     expect(stats["by_model"]).toEqual({ "m-free": 1 });
@@ -426,7 +453,7 @@ describe("proxy integration", () => {
     const config = testConfig();
     const at = new Date("2026-12-06T12:00:00Z");
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl, () => at)));
-    const res = await fetch(`${base}/v1/chat/completions`, {
+    const res = await authFetch(`${base}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ messages: [] }),
@@ -447,7 +474,7 @@ describe("proxy integration", () => {
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
     // Odd spacing: a parse-then-reserialize proxy would not reproduce this.
     const raw = '{"model" :  "m" ,"messages" : [{"role" : "user" , "content" : "hi"}]}';
-    const res = await fetch(`${base}/v1/chat/completions`, {
+    const res = await authFetch(`${base}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: raw,
@@ -480,7 +507,7 @@ describe("proxy integration", () => {
     const fetchImpl = vi.fn(async () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }));
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/chat/completions`, {
+    const res = await authFetch(`${base}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "m", messages: [], stream: true }),
@@ -505,7 +532,7 @@ describe("proxy integration", () => {
     );
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(200);
     expect(res.headers.get("set-cookie")).toContain("aff=1");
   });
@@ -516,7 +543,7 @@ describe("proxy integration", () => {
     const base = await listen(
       createProxyServer(config, proxyDeps(fetchImpl)),
     );
-    const res = await fetch(`${base}/v1/models`, { method: "POST", body: "0123456789abcdef" });
+    const res = await authFetch(`${base}/v1/chat/completions`, { method: "POST", body: "0123456789abcdef" });
     expect(res.status).toBe(413);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
@@ -533,7 +560,7 @@ describe("proxy integration", () => {
         c.close();
       },
     });
-    const res = await fetch(`${base}/v1/models`, {
+    const res = await authFetch(`${base}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "text/plain" },
       body: big as never,
@@ -555,7 +582,7 @@ describe("proxy integration", () => {
         c.close();
       },
     });
-    const res = await fetch(`${base}/v1/models`, {
+    const res = await authFetch(`${base}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "text/plain" },
       body: exact as never,
@@ -584,10 +611,10 @@ describe("proxy integration", () => {
     });
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/chat/completions?x=1&y=2`, {
+    const res = await authFetch(`${base}/v1/chat/completions?x=1&y=2`, {
       method: "POST",
       headers: {
-        authorization: "Bearer [REDACTED]",
+        authorization: `Bearer ${TEST_LOCAL_TOKEN}`,
         accept: "application/json",
         "x-session-affinity": "abc",
         "x-custom": "drop-me",
@@ -612,7 +639,8 @@ describe("proxy integration", () => {
     });
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await rawRequest(portOf(base), "POST", "/v1/models", {
+    const res = await rawRequest(portOf(base), "POST", "/v1/chat/completions", {
+      ...AUTH,
       connection: "accept",
       accept: "should-be-dropped",
       "content-type": "application/json",
@@ -645,7 +673,7 @@ describe("proxy integration", () => {
     const fetchImpl = vi.fn(async () => new Response("{}", { status: 200 }));
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`, {
+    const res = await authFetch(`${base}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-encoding": "gzip", "content-type": "text/plain" },
       body: "hello",
@@ -660,10 +688,10 @@ describe("proxy integration", () => {
     const base = await listen(
       createProxyServer(config, {
         fetchImpl: fetchImpl as never,
-        readSecrets: () => ({ apiKey: "short" }),
+        readSecrets: () => ({ apiKey: "short", localToken: TEST_LOCAL_TOKEN }),
       }),
     );
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(500);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
@@ -679,7 +707,7 @@ describe("proxy integration", () => {
         },
       }),
     );
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(500);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
@@ -690,7 +718,7 @@ describe("proxy integration", () => {
     });
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual({ error: "OrcaRouter request failed" });
   });
@@ -702,7 +730,7 @@ describe("proxy integration", () => {
     });
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(502);
     expect(await res.json()).toEqual({ error: "OrcaRouter request failed" });
   });
@@ -715,7 +743,7 @@ describe("proxy integration", () => {
     const fetchImpl = vi.fn(async () => new Response("{}", { status: 200, headers: upstreamHeaders }));
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(200);
     expect(res.headers.get("set-cookie")).toBeNull();
   });
@@ -735,7 +763,7 @@ describe("proxy integration", () => {
     );
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(429);
     expect(await res.text()).toBe("limited");
     expect(res.headers.get("x-keep")).toBe("yes");
@@ -746,7 +774,7 @@ describe("proxy integration", () => {
     const fetchImpl = vi.fn(async () => new Response(null, { status: 200 }));
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("");
   });
@@ -758,7 +786,7 @@ describe("proxy integration", () => {
     const fetchImpl = vi.fn(async () => new Response("{}", { status: 200, headers: upstreamHeaders }));
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/models`);
+    const res = await authFetch(`${base}/v1/models`);
     expect(res.status).toBe(200);
     expect(res.headers.getSetCookie()).toEqual(["a=1; Path=/", "b=2; Path=/"]);
   });
@@ -769,7 +797,7 @@ describe("proxy integration", () => {
     const at = new Date("2026-12-06T12:00:00Z");
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl, () => at)));
     for (const model of ["toString", "constructor", "__proto__"]) {
-      const res = await fetch(`${base}/v1/chat/completions`, {
+      const res = await authFetch(`${base}/v1/chat/completions`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ model, messages: [] }),
@@ -796,7 +824,7 @@ describe("proxy integration", () => {
     const at = new Date("2026-12-06T12:00:00Z");
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl, () => at)));
     const raw = "{not valid json";
-    const res = await fetch(`${base}/v1/chat/completions`, {
+    const res = await authFetch(`${base}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: raw,
@@ -816,7 +844,8 @@ describe("proxy integration", () => {
     });
     const config = testConfig();
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await rawRequest(portOf(base), "POST", "/v1/models", {
+    const res = await rawRequest(portOf(base), "POST", "/v1/chat/completions", {
+      ...AUTH,
       connection: "content-type",
       "content-type": "application/json",
     }, JSON.stringify({ a: 1 }));
@@ -831,7 +860,7 @@ describe("proxy integration", () => {
     const config = testConfig({ dataDir: dir });
     const fetchImpl = vi.fn(async () => okJson({}));
     const base = await listen(createProxyServer(config, proxyDeps(fetchImpl)));
-    const res = await fetch(`${base}/v1/chat/completions`, {
+    const res = await authFetch(`${base}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "m-free", messages: [] }),
@@ -841,13 +870,71 @@ describe("proxy integration", () => {
     expect(stats.status).toBe(500);
   });
 
+  it("rejects forwarded requests without the local token", async () => {
+    const fetchImpl = vi.fn(async () => okJson({}));
+    const base = await listen(createProxyServer(testConfig(), proxyDeps(fetchImpl)));
+    const post = (headers: Record<string, string>) =>
+      fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ model: "m-free", messages: [] }),
+      });
+    expect((await post({})).status).toBe(401);
+    expect((await post({ authorization: "Bearer local-proxy" })).status).toBe(401);
+    expect((await post({ authorization: `Bearer ${TEST_LOCAL_TOKEN}x` })).status).toBe(401);
+    expect((await post({ authorization: TEST_LOCAL_TOKEN })).status).toBe(401);
+    const res = await fetch(`${base}/v1/models`);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toBe("Bearer");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("returns 500 and forwards nothing when no local token is configured", async () => {
+    const fetchImpl = vi.fn(async () => okJson({}));
+    const base = await listen(
+      createProxyServer(testConfig(), {
+        fetchImpl: fetchImpl as never,
+        readSecrets: () => ({ apiKey: TEST_API_KEY, localToken: "" }),
+      }),
+    );
+    // An empty token must not match an empty or missing bearer.
+    expect((await fetch(`${base}/v1/models`, { headers: { authorization: "Bearer " } })).status).toBe(500);
+    expect((await fetch(`${base}/v1/models`)).status).toBe(500);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("does not forward other OrcaRouter endpoints or methods", async () => {
+    const fetchImpl = vi.fn(async () => okJson({}));
+    const base = await listen(createProxyServer(testConfig(), proxyDeps(fetchImpl)));
+    expect((await authFetch(`${base}/v1/keys`)).status).toBe(404);
+    expect((await authFetch(`${base}/v1/models`, { method: "POST", body: "{}" })).status).toBe(404);
+    expect((await rawRequest(portOf(base), "DELETE", "/v1/models/x", AUTH)).status).toBe(405);
+    expect((await rawRequest(portOf(base), "OPTIONS", "/v1/models", AUTH)).status).toBe(405);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("counts over-long model ids as unknown", async () => {
+    const fetchImpl = vi.fn(async () => okJson({}));
+    const at = new Date("2026-12-06T12:00:00Z");
+    const base = await listen(createProxyServer(testConfig(), proxyDeps(fetchImpl, () => at)));
+    const res = await authFetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: `${"x".repeat(300)}-free`, messages: [] }),
+    });
+    expect(res.status).toBe(200);
+    const stats = (await (await fetch(`${base}/stats`)).json()) as Record<string, unknown>;
+    expect(stats).toMatchObject({ paid_used: 1, free_used: 0 });
+    expect(stats["by_model"]).toEqual({ unknown: 1 });
+  });
+
   it("answers HEAD /stats without upstream or credentials", async () => {
     const fetchImpl = vi.fn(async () => new Response("should not happen", { status: 500 }));
     const config = testConfig();
     const base = await listen(
       createProxyServer(config, {
         fetchImpl,
-        readSecrets: () => ({ apiKey: "" }),
+        readSecrets: () => ({ apiKey: "", localToken: "" }),
         now: () => new Date("2026-12-06T12:00:00Z"),
       }),
     );
@@ -855,5 +942,76 @@ describe("proxy integration", () => {
     expect(res.status).toBe(200);
     expect(res.text).toBe("");
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+describe("by_model cap", () => {
+  it("tallies model ids past the cap under (other) while totals stay exact", () => {
+    const dir = trackDir(fs.mkdtempSync(path.join(os.tmpdir(), "orca-cap-")));
+    const at = new Date("2026-12-06T12:00:00Z");
+    // Write the store directly: recording 500 requests one by one is slow.
+    const byModel: Record<string, number> = {};
+    for (let i = 0; i < MAX_MODELS_PER_MAP; i++) byModel[`m${i}`] = 1;
+    const counts = { free_used: 0, free_rejected: 0, paid_used: MAX_MODELS_PER_MAP, paid_rejected: 0, by_model: byModel };
+    fs.writeFileSync(path.join(dir, "counts.json"), JSON.stringify({ days: { "2026-12-06": counts }, lifetime: counts }));
+    recordRequest(dir, "m0", 200, at);
+    recordRequest(dir, "brand-new-free", 200, at);
+    recordRequest(dir, "another-new", 200, at);
+    const stats = buildStats(dir, at);
+    expect(stats.paid_used).toBe(MAX_MODELS_PER_MAP + 2);
+    expect(stats.free_used).toBe(1);
+    expect(stats.by_model["m0"]).toBe(2);
+    expect(stats.by_model["brand-new-free"]).toBeUndefined();
+    expect(stats.by_model[OTHER_MODELS_KEY]).toBe(2);
+    expect(Object.keys(stats.lifetime.by_model).length).toBe(MAX_MODELS_PER_MAP + 1);
+  });
+});
+
+describe("local token", () => {
+  it("validates the token shape", () => {
+    expect(validateLocalToken(TEST_LOCAL_TOKEN)).toBe(true);
+    expect(validateLocalToken("")).toBe(false);
+    expect(validateLocalToken("short")).toBe(false);
+    expect(validateLocalToken("has spaces in the middle!")).toBe(false);
+  });
+  it("matches only an exact Bearer token", () => {
+    expect(bearerMatches(`Bearer ${TEST_LOCAL_TOKEN}`, TEST_LOCAL_TOKEN)).toBe(true);
+    expect(bearerMatches(`bearer ${TEST_LOCAL_TOKEN}`, TEST_LOCAL_TOKEN)).toBe(true);
+    expect(bearerMatches(undefined, TEST_LOCAL_TOKEN)).toBe(false);
+    expect(bearerMatches(TEST_LOCAL_TOKEN, TEST_LOCAL_TOKEN)).toBe(false);
+    expect(bearerMatches(`Bearer ${TEST_LOCAL_TOKEN} extra`, TEST_LOCAL_TOKEN)).toBe(false);
+    expect(bearerMatches("Bearer other-token-0123456789", TEST_LOCAL_TOKEN)).toBe(false);
+  });
+  it("generates a token once and never overwrites it", () => {
+    const dir = path.join(trackDir(fs.mkdtempSync(path.join(os.tmpdir(), "orca-tok-"))), "nested");
+    const created = ensureLocalToken(dir, {});
+    expect(created).toBe(path.join(dir, "local-token"));
+    const token = fs.readFileSync(created!, "utf8");
+    expect(token).toBe(token.trim());
+    expect(validateLocalToken(token)).toBe(true);
+    expect(token.length).toBeGreaterThanOrEqual(43);
+    expect(ensureLocalToken(dir, {})).toBeUndefined();
+    expect(fs.readFileSync(created!, "utf8").trim()).toBe(token);
+    if (process.platform !== "win32") {
+      expect(fs.statSync(created!).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+    }
+  });
+  it("skips generation when ORCA_PROXY_TOKEN is set", () => {
+    const dir = trackDir(fs.mkdtempSync(path.join(os.tmpdir(), "orca-tok-")));
+    expect(ensureLocalToken(dir, { ORCA_PROXY_TOKEN: TEST_LOCAL_TOKEN })).toBeUndefined();
+    expect(fs.existsSync(path.join(dir, "local-token"))).toBe(false);
+  });
+  it("flags group/world-readable secret files on POSIX only", () => {
+    const dir = trackDir(fs.mkdtempSync(path.join(os.tmpdir(), "orca-perm-")));
+    const keyFile = path.join(dir, "api-key");
+    fs.writeFileSync(keyFile, TEST_API_KEY);
+    expect(looseSecretFiles(dir, "win32")).toEqual([]);
+    if (process.platform !== "win32") {
+      fs.chmodSync(keyFile, 0o644);
+      expect(looseSecretFiles(dir)).toEqual([keyFile]);
+      fs.chmodSync(keyFile, 0o600);
+      expect(looseSecretFiles(dir)).toEqual([]);
+    }
   });
 });

@@ -18,7 +18,7 @@ Unlike its sibling [opencode-cloudflare-workers-ai-proxy](https://github.com/Mur
 2. Create `~/.config/opencode/orcarouter-proxy/` (or point `ORCA_PROXY_DIR` elsewhere) and put your real key in it:
    - `api-key`: your OrcaRouter API key (`sk-orca-…`)
 
-   Or set `ORCAROUTER_API_KEY` in the environment instead of the file.
+   Or set `ORCAROUTER_API_KEY` in the environment instead of the file. On Linux/macOS, restrict the key to your user (`chmod 600 api-key`); the proxy warns at startup if `api-key` or `local-token` is readable by other users. On Windows, the file inherits your profile's permissions — keep it under your user profile.
 
 3. Start the proxy:
 
@@ -26,13 +26,15 @@ Unlike its sibling [opencode-cloudflare-workers-ai-proxy](https://github.com/Mur
    npm start
    ```
 
+   On first start the proxy generates `local-token` (owner-only) in the same directory and logs its path. Every forwarded request must carry it as `Authorization: Bearer <token>`; set `ORCA_PROXY_TOKEN` instead if you prefer to manage the token yourself.
+
    The proxy defaults to `127.0.0.1:8789`. Set `ORCA_PROXY_HOST` to a loopback IP and `ORCA_PROXY_PORT` to a different port if needed (the port must be 1-65535; the host must be `127.x.x.x` or `::1`). Blank or unset variables fall back to these defaults. Set `ORCA_PROXY_DIR` to read credentials and write counts somewhere else.
 
-4. Copy the `orcarouter-proxy` entry from `opencode.provider.json` into the top-level `providers` object in `~/.config/opencode/opencode.json`. Match `baseURL` to the proxy's address and port, then check that `opencode models` lists `orcarouter-proxy/<model>`. The file ships the free models from OrcaRouter's live free-package list plus their paid bases (add more models by copying an entry):
+4. Copy the `orcarouter-proxy` entry from `opencode.provider.json` into the top-level `providers` object in `~/.config/opencode/opencode.json`. Match `baseURL` to the proxy's address and port. Its `apiKey` reads the local token with `{file:~/.config/opencode/orcarouter-proxy/local-token}`; change that path if you use `ORCA_PROXY_DIR`, or use `{env:ORCA_PROXY_TOKEN}` if you set the token through the environment. Then check that `opencode models` lists `orcarouter-proxy/<model>`. The file ships the free models from OrcaRouter's live free-package list plus their paid bases (add more models by copying an entry):
    - `deepseek/deepseek-v4-flash-free`, `deepseek/deepseek-v4.1-flash-free`, `tencent/hy3-free`, `tencent/hy4-preview-free`, `z-ai/glm-5.3-flash-free`
    - `deepseek/deepseek-v4-flash`, `deepseek/deepseek-v4.1-flash`, `tencent/hy3`, `tencent/hy4-preview`, `z-ai/glm-5.3-flash`
 
-`GET /healthz` answers `{"ok":true}` locally without credentials and without touching OrcaRouter. `GET /stats` answers today's counters plus lifetime totals, e.g.:
+`GET /healthz` answers `{"ok":true}` locally without the token or credentials and without touching OrcaRouter. `GET /stats` answers today's counters plus lifetime totals, also without the token (AI Meter reads it; it exposes only counts and model ids), e.g.:
 
 ```json
 {
@@ -55,7 +57,9 @@ A request counts as **free** when the model id ends with `-free` or equals `orca
 
 OrcaRouter's docs warn to check the `pricing` block rather than the name — but also state the `-free` suffix *is* the mark — so the name rule is right for the models OrcaRouter publishes today. It is still a heuristic: if OrcaRouter ever ships a paid model with a `-free` suffix (or vice versa), update `isFreeModel` in `src/counting.ts` rather than silently billing wrong.
 
-Counted endpoints: `POST /chat/completions` and `POST /responses` (with or without the `/v1` prefix). Every other path — including Anthropic-style `POST /messages` — is forwarded untouched but **not** counted.
+Counted endpoints: `POST /chat/completions` and `POST /responses` (with or without the `/v1` prefix). Besides those, only `GET /models` and `GET /models/<id>` are forwarded (uncounted). Every other path — account and key endpoints, Anthropic-style `POST /messages`, … — answers 404 and never reaches OrcaRouter.
+
+Model ids longer than 200 characters are counted as `"unknown"`, and each `by_model` map keeps at most 500 distinct ids; further new ids are tallied under `"(other)"`. The free/paid totals stay exact either way.
 
 Run one proxy instance per data dir: within a process, counting is synchronous and safe, but two instances sharing `counts.json` can read the same totals and overwrite each other's increments. Upstream redirects are not followed — like the Cloudflare proxy, a redirect surfaces as HTTP 502.
 
@@ -75,14 +79,14 @@ Any client that bypasses the proxy — the OrcaRouter website, Pi, another host,
 
 ## Security notes
 
-- The provider's `local-proxy` key is a placeholder. Keep the real `sk-orca-…` key in the proxy's environment or credential file. The repository ignores `api-key` and `counts.json`.
-- The proxy listens on loopback and rejects browser requests with `Origin` or `Sec-Fetch-Site` headers. Local programs can use the proxy and incur charges on your OrcaRouter account.
-- Only `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS` are forwarded. Request bodies pass through byte-for-byte; compressed request bodies are rejected, response `set-cookie` headers are forwarded (session affinity), and other hop-by-hop framing headers are stripped.
+- OpenCode never sees the real `sk-orca-…` key: it authenticates to the proxy with the local token, and the proxy swaps in the real key. The repository ignores `api-key`, `local-token` and `counts.json`.
+- The proxy listens on loopback, rejects browser requests with `Origin` or `Sec-Fetch-Site` headers, and refuses (401) any forwarded request without the local token, so other local users, processes or URL-fetching services cannot spend your key unless they can read `local-token`. Rotate the token by deleting the file and restarting the proxy (then restart OpenCode).
+- Only the routes listed above are forwarded, with `GET`, `HEAD` and `POST` the only accepted methods. Request bodies pass through byte-for-byte; compressed request bodies are rejected, response `set-cookie` headers are forwarded (session affinity), and other hop-by-hop framing headers are stripped.
 - No enforcement: the proxy counts up to and past the cap. Blocking at the cap is a follow-up decision, not this tool.
 
 ## AI disclosure
 
-This project was written with AI assistance (Muse Spark) from a handoff, mirroring the structure, code style, and tests of [opencode-cloudflare-workers-ai-proxy](https://github.com/Murzinio/opencode-cloudflare-workers-ai-proxy). The free-model list was read live from OrcaRouter's public free-package endpoint. Review the code before you give it your OrcaRouter key.
+This project was written with AI assistance (Muse Spark) from a handoff, mirroring the structure, code style, and tests of [opencode-cloudflare-workers-ai-proxy](https://github.com/Murzinio/opencode-cloudflare-workers-ai-proxy). The free-model list was read live from OrcaRouter's public free-package endpoint. A later security audit and its fixes (local bearer token, forwarded-route allowlist, bounded counts, owner-only secret files, dev-dependency upgrade) were done by Claude (Claude Code, Opus 5.5), which also verified the proxy live against OrcaRouter's free models. Review the code before you give it your OrcaRouter key.
 
 ## License
 

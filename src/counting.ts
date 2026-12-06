@@ -18,6 +18,14 @@ import path from "node:path";
 
 export const COUNTS_FILE = "counts.json";
 
+/**
+ * Distinct model ids kept per by_model map (per day and lifetime). Model ids
+ * come from clients, so the map must stay bounded; ids past the cap are
+ * tallied under OTHER_MODELS_KEY. Free/paid totals stay exact either way.
+ */
+export const MAX_MODELS_PER_MAP = 500;
+export const OTHER_MODELS_KEY = "(other)";
+
 export interface DayCounts {
   free_used: number;
   free_rejected: number;
@@ -115,7 +123,7 @@ export function loadStore(dataDir: string): CountsStore {
 }
 
 export function saveStore(dataDir: string, store: CountsStore): void {
-  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const filePath = path.join(dataDir, COUNTS_FILE);
   const tmpPath = `${filePath}.${process.pid}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2));
@@ -131,7 +139,9 @@ function bump(counts: DayCounts, model: string, outcome: "used" | "rejected"): v
     if (free) counts.free_rejected += 1;
     else counts.paid_rejected += 1;
   }
-  counts.by_model[model] = (counts.by_model[model] ?? 0) + 1;
+  const known = counts.by_model[model] !== undefined;
+  const key = known || Object.keys(counts.by_model).length < MAX_MODELS_PER_MAP ? model : OTHER_MODELS_KEY;
+  counts.by_model[key] = (counts.by_model[key] ?? 0) + 1;
 }
 
 /** Record one counted request (2xx or 429). Throws on I/O errors. */

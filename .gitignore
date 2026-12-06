@@ -4,3 +4,4 @@ counts.json
 counts.json.*.tmp
 node_modules/
 dist/
+local-token

@@ -3,16 +3,25 @@ import { pathToFileURL } from "node:url";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
+  API_KEY_FILE,
+  LOCAL_TOKEN_FILE,
   MAX_BODY_BYTES,
   UPSTREAM_BASE,
+  bearerMatches,
+  ensureDataDir,
+  ensureLocalToken,
   loadConfig,
+  looseSecretFiles,
   readSecret,
   validateCredentials,
+  validateLocalToken,
   type ProxyConfig,
 } from "./config.js";
 import { buildStats, recordRequest } from "./counting.js";
 
-export const ALLOWED_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+// GET/HEAD for /healthz, /stats and /models; POST for completions. Nothing
+// the proxy forwards needs another method, so nothing else gets the key.
+export const ALLOWED_METHODS = new Set(["GET", "HEAD", "POST"]);
 
 const FORWARD_REQUEST_HEADERS = ["accept", "content-type", "x-session-affinity"] as const;
 
@@ -38,11 +47,14 @@ const OMIT_RESPONSE_HEADERS = new Set([
 const TARGET_RE = /^(\/[A-Za-z0-9._~@/-]*)(\?[^#]*)?$/;
 const DOT_SEGMENT_RE = /(?:^|\/)\.{1,2}(?:\/|$)/;
 
-// Paths whose POSTs are counted. OrcaRouter speaks OpenAI natively, so this
-// proxy forwards every other path untouched — including Anthropic-style
-// /messages, which is forwarded but NOT counted (no model convention to bill
-// it against). State this in the README, not in a silent heuristic.
+// Paths whose POSTs are forwarded and counted. Besides these, only GET
+// /models and GET /models/<id> are forwarded; every other OrcaRouter
+// endpoint (account, keys, Anthropic-style /messages, …) answers 404 here so
+// a local client cannot reach it with the real key.
 const COUNTED_PATHS = new Set(["/chat/completions", "/responses"]);
+
+/** Longest model id recorded by name; longer ones count as "unknown". */
+export const MAX_MODEL_ID_LENGTH = 200;
 
 export interface ParsedTarget {
   /** Path after stripping an optional /v1 prefix. */
@@ -51,6 +63,8 @@ export interface ParsedTarget {
   search: string;
   /** True for POSTs to a counted completions endpoint. */
   isCounted: boolean;
+  /** True when the method + path may be forwarded upstream. */
+  isForwarded: boolean;
 }
 
 function singleHeader(value: string | string[] | undefined): string | undefined {
@@ -73,10 +87,13 @@ export function parseTargetUrl(url: string | undefined, method: string | undefin
   if (rawPath.includes("//") || DOT_SEGMENT_RE.test(rawPath)) return null;
   const subPath = rawPath.replace(/^\/v1(?=\/|$)/, "") || "/";
   const normalized = subPath.replace(/\/$/, "") || "/";
+  const isCounted = method === "POST" && COUNTED_PATHS.has(normalized);
+  const isModels = normalized === "/models" || normalized.startsWith("/models/");
   return {
     subPath,
     search: target[2] ?? "",
-    isCounted: method === "POST" && COUNTED_PATHS.has(normalized),
+    isCounted,
+    isForwarded: isCounted || (method === "GET" && isModels),
   };
 }
 
@@ -108,7 +125,9 @@ export function extractModel(body: Buffer | string | undefined): string {
     const parsed: unknown = JSON.parse(body.toString("utf8"));
     if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
       const model = (parsed as Record<string, unknown>)["model"];
-      if (typeof model === "string" && model.length > 0) return model;
+      // Length-capped: the id becomes a key in counts.json, and an
+      // unbounded client string must not bloat the file.
+      if (typeof model === "string" && model.length > 0 && model.length <= MAX_MODEL_ID_LENGTH) return model;
     }
   } catch {
     // Not JSON (or not UTF-8): forwarded untouched, counted as unknown.
@@ -130,7 +149,7 @@ async function readBody(req: http.IncomingMessage, maxBytes: number): Promise<Bu
 
 export interface ProxyDeps {
   fetchImpl?: typeof fetch;
-  readSecrets?: () => { apiKey: string };
+  readSecrets?: () => { apiKey: string; localToken: string };
   now?: () => Date;
 }
 
@@ -140,7 +159,8 @@ export function createProxyServer(config: ProxyConfig, deps: ProxyDeps = {}): ht
   const readSecrets =
     deps.readSecrets ??
     (() => ({
-      apiKey: readSecret("ORCAROUTER_API_KEY", "api-key", process.env, config.dataDir),
+      apiKey: readSecret("ORCAROUTER_API_KEY", API_KEY_FILE, process.env, config.dataDir),
+      localToken: readSecret("ORCA_PROXY_TOKEN", LOCAL_TOKEN_FILE, process.env, config.dataDir),
     }));
 
   const server = http.createServer((req, res) => {
@@ -215,11 +235,27 @@ export function createProxyServer(config: ProxyConfig, deps: ProxyDeps = {}): ht
       return;
     }
 
-    let secrets: { apiKey: string };
+    let secrets: { apiKey: string; localToken: string };
     try {
       secrets = readSecrets();
     } catch {
       sendError(res, 500, "Could not read OrcaRouter credentials");
+      return;
+    }
+    if (!validateLocalToken(secrets.localToken)) {
+      sendError(res, 500, "Missing or invalid local proxy token");
+      return;
+    }
+    // Every forwarded request spends the real key, so every one must prove it
+    // holds the local token. /healthz and /stats above stay open: they expose
+    // nothing but counters.
+    if (!bearerMatches(singleHeader(req.headers.authorization), secrets.localToken)) {
+      res.writeHead(401, { "Content-Type": "application/json", Connection: "close", "WWW-Authenticate": "Bearer" });
+      res.end(JSON.stringify({ error: "Missing or wrong local proxy token" }));
+      return;
+    }
+    if (!parsed.isForwarded) {
+      sendError(res, 404, "Endpoint not forwarded by this proxy");
       return;
     }
     if (!validateCredentials(secrets.apiKey)) {
@@ -322,6 +358,21 @@ export function createProxyServer(config: ProxyConfig, deps: ProxyDeps = {}): ht
 
 export function startFromEnv(): http.Server {
   const config = loadConfig(process.env);
+  ensureDataDir(config.dataDir);
+  const generated = ensureLocalToken(config.dataDir);
+  if (generated !== undefined) {
+    console.log(`orcarouter-proxy: generated a local token in ${generated}; point OpenCode's apiKey at it (see README)`);
+  }
+  // Fail fast: an empty or malformed token (env or file) would otherwise turn
+  // every forwarded request into a 500 with no hint at startup.
+  if (!validateLocalToken(readSecret("ORCA_PROXY_TOKEN", LOCAL_TOKEN_FILE, process.env, config.dataDir))) {
+    throw new Error(
+      `the local token (ORCA_PROXY_TOKEN or ${LOCAL_TOKEN_FILE} in ${config.dataDir}) must be 16-512 characters of [A-Za-z0-9._~+/=-]; delete the file to regenerate it`,
+    );
+  }
+  for (const file of looseSecretFiles(config.dataDir)) {
+    console.warn(`orcarouter-proxy: WARNING ${file} is readable by other users; run chmod 600 on it`);
+  }
   const server = createProxyServer(config);
   server.on("error", (err: NodeJS.ErrnoException) => {
     // Every listen-phase failure (EADDRINUSE, EADDRNOTAVAIL, EACCES, …) is
