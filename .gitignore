@@ -1,0 +1,6 @@
+api-key
+.env
+counts.json
+counts.json.*.tmp
+node_modules/
+dist/

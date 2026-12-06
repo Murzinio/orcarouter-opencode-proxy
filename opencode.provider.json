@@ -1,0 +1,54 @@
+{
+  "providers": {
+    "orcarouter-proxy": {
+      "name": "OrcaRouter (Proxy)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8789/v1",
+        "apiKey": "local-proxy"
+      },
+      "models": {
+        "deepseek/deepseek-v4-flash-free": {
+          "modelID": "deepseek/deepseek-v4-flash-free",
+          "name": "DeepSeek V4 Flash (free)"
+        },
+        "deepseek/deepseek-v4.1-flash-free": {
+          "modelID": "deepseek/deepseek-v4.1-flash-free",
+          "name": "DeepSeek V4.1 Flash (free)"
+        },
+        "tencent/hy3-free": {
+          "modelID": "tencent/hy3-free",
+          "name": "Tencent HY3 (free)"
+        },
+        "tencent/hy4-preview-free": {
+          "modelID": "tencent/hy4-preview-free",
+          "name": "Tencent HY4 Preview (free)"
+        },
+        "z-ai/glm-5.3-flash-free": {
+          "modelID": "z-ai/glm-5.3-flash-free",
+          "name": "GLM 5.3 Flash (free)"
+        },
+        "deepseek/deepseek-v4-flash": {
+          "modelID": "deepseek/deepseek-v4-flash",
+          "name": "DeepSeek V4 Flash"
+        },
+        "deepseek/deepseek-v4.1-flash": {
+          "modelID": "deepseek/deepseek-v4.1-flash",
+          "name": "DeepSeek V4.1 Flash"
+        },
+        "tencent/hy3": {
+          "modelID": "tencent/hy3",
+          "name": "Tencent HY3"
+        },
+        "tencent/hy4-preview": {
+          "modelID": "tencent/hy4-preview",
+          "name": "Tencent HY4 Preview"
+        },
+        "z-ai/glm-5.3-flash": {
+          "modelID": "z-ai/glm-5.3-flash",
+          "name": "GLM 5.3 Flash"
+        }
+      }
+    }
+  }
+}
